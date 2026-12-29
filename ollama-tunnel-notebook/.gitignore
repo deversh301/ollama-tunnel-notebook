@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.nbp_checkpoints/
+*.log
+.env
