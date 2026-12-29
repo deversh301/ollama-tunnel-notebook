@@ -13,7 +13,7 @@ Simple notebook setup to run Ollama with `qwen3-coder:30b` on dual GPUs (`0,1`) 
 ## Step 2: Install Ollama
 
 ```bash
-!curl -fsSL [https://ollama.com/install.sh](https://ollama.com/install.sh) | sh
+!curl -fsSL https://ollama.com/install.sh | sh
 ```
 
 ## Step 3: Install `cloudflared`
@@ -21,7 +21,7 @@ Simple notebook setup to run Ollama with `qwen3-coder:30b` on dual GPUs (`0,1`) 
 Install this before starting the tunnel.
 
 ```bash
-!which cloudflared || (wget -q [https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64](https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64) -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
+ !which cloudflared || (wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
 !cloudflared --version
 ```
 
@@ -58,7 +58,7 @@ with open("/tmp/ollama.log", "a") as ollama_log:
 up = False
 for _ in range(30):
     try:
-        with urllib.request.urlopen("[http://127.0.0.1:11434/api/tags](http://127.0.0.1:11434/api/tags)", timeout=2) as resp:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as resp:
             if resp.status == 200:
                 up = True
                 break
@@ -76,7 +76,7 @@ if cf_bin:
     cf_log_path = "/tmp/cloudflared.log"
     with open(cf_log_path, "a") as cf_log:
         subprocess.Popen(
-            [cf_bin, "tunnel", "--url", "[http://127.0.0.1:11434](http://127.0.0.1:11434)", "--no-autoupdate"],
+            [cf_bin, "tunnel", "--url", "http://127.0.0.1:11434", "--no-autoupdate"],
             stdout=cf_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -131,4 +131,35 @@ def keep_alive_loop():
 t = threading.Thread(target=keep_alive_loop, daemon=True)
 t.start()
 print("Keep-alive thread started.")
+```
+
+## Step 7: Run first chat for smooth implementation
+
+
+```python
+import os, re, urllib.request, json
+
+# Tunnel URL log se uthao, warna localhost fallback
+log = open("/tmp/cloudflared.log", errors="replace").read() if os.path.exists("/tmp/cloudflared.log") else ""
+m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", log)
+url = (m[-1] if m else "http://127.0.0.1:11434").rstrip("/")
+print("Using:", url)
+
+payload = {
+    "model": "qwen3-coder:30b",
+    "messages": [
+        {"role": "system", "content": "Reply in one short line."},
+        {"role": "user", "content": "hi how are you"}
+    ],
+    "stream": False,
+}
+
+req = urllib.request.Request(
+    f"{url}/api/chat",
+    data=json.dumps(payload).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=120) as r:
+    data = json.loads(r.read().decode())
+    print(data["message"]["content"])
 ```
