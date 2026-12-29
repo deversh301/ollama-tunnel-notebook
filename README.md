@@ -1,47 +1,134 @@
-# Ollama + Cloudflare Tunnel Notebook
+# Ollama + Cloudflare Tunnel (Kaggle / Colab)
 
-This repository provides a Jupyter notebook setup for running Ollama with a public Cloudflare tunnel, useful for development and testing LLMs in cloud environments.
+Simple notebook setup to run Ollama with `qwen3-coder:30b` on dual GPUs (`0,1`) and expose it via a temporary Cloudflare Quick Tunnel.
 
-## Prerequisites
+> **Note:** `OLLAMA_ORIGINS="*"` and `trycloudflare.com` URLs are public without auth. Only use for temporary testing.
 
-- `zstd` package
-- `ollama` installed
-- `cloudflared` installed
-- NVIDIA GPU (for CUDA support)
+## Step 1: Install `zstd`
 
-## Quick Start
+```bash
+!apt-get update -qq && apt-get install -y -qq zstd
+```
 
-1. Install dependencies:
-   ```bash
-   !apt-get update -qq && apt-get install -y -qq zstd
-   !curl -fsSL https://ollama.com/install.sh | sh
-   !which cloudflared || (wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
-   ```
+## Step 2: Install Ollama
 
-2. Start the tunnel:
-   ```python
-   from scripts.start_ollama_tunnel import start_ollama_and_tunnel
-   tunnel_url = start_ollama_and_tunnel(cuda_devices="0,1")
-   print("Tunnel URL:", tunnel_url)
-   ```
+```bash
+!curl -fsSL [https://ollama.com/install.sh](https://ollama.com/install.sh) | sh
+```
 
-3. Pull a model:
-   ```bash
-   !ollama pull qwen3-coder:30b
-   ```
+## Step 3: Install `cloudflared`
 
-4. Start keep-alive monitoring:
-   ```python
-   from scripts.keep_alive import start_keep_alive
-   start_keep_alive(interval_sec=240, ollama_url="http://127.0.0.1:11434")
-   print("Keep-alive thread started.")
-   ```
+Install this before starting the tunnel.
 
-## GPU Configuration
+```bash
+!which cloudflared || (wget -q [https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64](https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64) -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
+!cloudflared --version
+```
 
-- **Multi-GPU**: Use `--cuda-devices 0,1` (default)
-- **Single-GPU**: Use `--cuda-devices 0`
+## Step 4: Start Ollama Server & Cloudflare Tunnel
 
-## Security Note
+```python
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.request
 
-The setup uses `OLLAMA_ORIGINS="*"` and public Cloudflare tunnels (`trycloudflare.com`) which expose the endpoint without authentication. This is suitable only for development or controlled environments.
+ollama_bin = shutil.which("ollama") or "/usr/local/bin/ollama"
+if not os.path.exists(ollama_bin):
+    raise RuntimeError("ollama binary not found")
+
+env = os.environ.copy()
+env["OLLAMA_HOST"] = "0.0.0.0:11434"
+env["OLLAMA_ORIGINS"] = "*"
+env["CUDA_VISIBLE_DEVICES"] = "0,1"
+env["OLLAMA_NUM_PARALLEL"] = "1"
+env["OLLAMA_FLASH_ATTENTION"] = "1"
+
+with open("/tmp/ollama.log", "a") as ollama_log:
+    subprocess.Popen(
+        [ollama_bin, "serve"],
+        stdout=ollama_log,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+
+up = False
+for _ in range(30):
+    try:
+        with urllib.request.urlopen("[http://127.0.0.1:11434/api/tags](http://127.0.0.1:11434/api/tags)", timeout=2) as resp:
+            if resp.status == 200:
+                up = True
+                break
+    except Exception:
+        time.sleep(1)
+
+if not up:
+    raise RuntimeError("Ollama failed to start; check /tmp/ollama.log")
+
+print("Ollama is up on 0.0.0.0:11434")
+
+cf_bin = shutil.which("cloudflared")
+cf_url = None
+if cf_bin:
+    cf_log_path = "/tmp/cloudflared.log"
+    with open(cf_log_path, "a") as cf_log:
+        subprocess.Popen(
+            [cf_bin, "tunnel", "--url", "[http://127.0.0.1:11434](http://127.0.0.1:11434)", "--no-autoupdate"],
+            stdout=cf_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    for _ in range(30):
+        time.sleep(1)
+        with open(cf_log_path, "r", errors="replace") as f:
+            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", f.read())
+        if match:
+            cf_url = match.group(0)
+            break
+
+print("Tunnel URL:", cf_url or "Install cloudflared or check /tmp/cloudflared.log")
+```
+
+## Step 5: Pull Model
+
+```bash
+!ollama pull qwen3-coder:30b
+```
+
+## Step 6: Keep-Alive & GPU Monitor Thread
+
+```python
+import subprocess
+import threading
+import time
+import urllib.request
+
+INTERVAL_SEC = 240  # 4 minutes
+OLLAMA_URL = "[http://127.0.0.1:11434](http://127.0.0.1:11434)"
+
+def check_ollama() -> str:
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=5) as resp:
+            return f"HTTP {resp.status}"
+    except Exception as exc:
+        return f"DOWN ({exc})"
+
+def keep_alive_loop():
+    tick = 0
+    while True:
+        tick += 1
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        status = check_ollama()
+        gpu = subprocess.getoutput(
+            "nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv,noheader"
+        ).replace("\n", " | ")
+        print(f"[{ts}] #{tick} ollama={status} | {gpu}", flush=True)
+        time.sleep(INTERVAL_SEC)
+
+t = threading.Thread(target=keep_alive_loop, daemon=True)
+t.start()
+print("Keep-alive thread started.")
+```

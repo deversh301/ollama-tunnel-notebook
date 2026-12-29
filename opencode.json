@@ -5,7 +5,7 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "Kaggle Qwen3 Coder",
       "options": {
-        "baseURL": "https://thousands-mods-personnel-electoral.trycloudflare.com/v1"
+        "baseURL": "https://distant-schema-common-moderate.trycloudflare.com/v1"
       },
       "models": {
         "qwen3-coder:30b": {
