@@ -1,8 +1,25 @@
-# Ollama + Cloudflare Tunnel (Kaggle / Colab)
+# Ollama + Cloudflare Named Tunnel (Kaggle / Colab)
 
-Simple notebook setup to run Ollama with `qwen3-coder:30b` on dual GPUs (`0,1`) and expose it via a temporary Cloudflare Quick Tunnel.
+Run Ollama with `qwen3.6:27b` on dual GPUs (`0,1`) and expose it remotely over a persistent Cloudflare Named Tunnel (`kaggle-ollama`) at `https://ollama.shinbyte.cloud`.
 
-> **Note:** `OLLAMA_ORIGINS="*"` and `trycloudflare.com` URLs are public without auth. Only use for temporary testing.
+> **Security Note:** `OLLAMA_ORIGINS="*"` exposes the Ollama API publicly without auth. Restrict access with **Cloudflare Access** or disable/remove the `ollama.shinbyte.cloud` route in Cloudflare once testing is done.
+
+## Exact Endpoints (Copy & Paste)
+
+* **Base / Ollama Host URL:** `https://ollama.shinbyte.cloud`
+* **OpenAI-Compatible Base URL:** `https://ollama.shinbyte.cloud/v1`
+* **Tags Check URL:** `https://ollama.shinbyte.cloud/api/tags`
+* **Chat API URL:** `https://ollama.shinbyte.cloud/api/chat`
+
+## Prerequisites (One-Time Cloudflare Setup)
+
+1. Domain `shinbyte.cloud` is active on Cloudflare.
+2. Named tunnel `kaggle-ollama` is created with a **Published application** route:
+   * Hostname: `ollama.shinbyte.cloud`
+   * Service URL: `http://127.0.0.1:11434` (or `http://localhost:11434`)
+3. Connector token is saved in **Kaggle Secrets** as `CF_TUNNEL_TOKEN` (attached to the notebook).
+
+No Cloudflare dashboard changes are needed on notebook restarts or fresh notebooks unless you rotate the token or edit routes.
 
 ## Step 1: Install `zstd`
 
@@ -18,42 +35,47 @@ Simple notebook setup to run Ollama with `qwen3-coder:30b` on dual GPUs (`0,1`) 
 
 ## Step 3: Install `cloudflared`
 
-Install this before starting the tunnel.
-
 ```bash
- !which cloudflared || (wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
+!which cloudflared || (curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared)
 !cloudflared --version
 ```
 
-## Step 4: Start Ollama Server & Cloudflare Tunnel
+## Step 4: Start Ollama Server & Named Tunnel
 
 ```python
 import os
-import re
 import shutil
 import subprocess
 import time
 import urllib.request
+from kaggle_secrets import UserSecretsClient
 
 ollama_bin = shutil.which("ollama") or "/usr/local/bin/ollama"
 if not os.path.exists(ollama_bin):
     raise RuntimeError("ollama binary not found")
 
+# Clean up any leftover processes from previous runs
+subprocess.run(["pkill", "-f", "cloudflared"], check=False)
+subprocess.run(["pkill", "-f", "ollama serve"], check=False)
+time.sleep(1)
+
 env = os.environ.copy()
 env["OLLAMA_HOST"] = "0.0.0.0:11434"
 env["OLLAMA_ORIGINS"] = "*"
+env["OLLAMA_MODELS"] = "/root/.ollama/models"
 env["CUDA_VISIBLE_DEVICES"] = "0,1"
 env["OLLAMA_NUM_PARALLEL"] = "1"
 env["OLLAMA_FLASH_ATTENTION"] = "1"
 
-with open("/tmp/ollama.log", "a") as ollama_log:
-    subprocess.Popen(
-        [ollama_bin, "serve"],
-        stdout=ollama_log,
-        stderr=subprocess.STDOUT,
-        env=env,
-        start_new_session=True,
-    )
+ollama_log = open("/tmp/ollama.log", "ab")
+subprocess.Popen(
+    [ollama_bin, "serve"],
+    stdout=ollama_log,
+    stderr=subprocess.STDOUT,
+    env=env,
+    start_new_session=True,
+    close_fds=True,
+)
 
 up = False
 for _ in range(30):
@@ -70,32 +92,34 @@ if not up:
 
 print("Ollama is up on 0.0.0.0:11434")
 
-cf_bin = shutil.which("cloudflared")
-cf_url = None
-if cf_bin:
-    cf_log_path = "/tmp/cloudflared.log"
-    with open(cf_log_path, "a") as cf_log:
-        subprocess.Popen(
-            [cf_bin, "tunnel", "--url", "http://127.0.0.1:11434", "--no-autoupdate"],
-            stdout=cf_log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    for _ in range(30):
-        time.sleep(1)
-        with open(cf_log_path, "r", errors="replace") as f:
-            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", f.read())
-        if match:
-            cf_url = match.group(0)
-            break
+token = UserSecretsClient().get_secret("CF_TUNNEL_TOKEN").strip()
+cf_bin = shutil.which("cloudflared") or "/usr/local/bin/cloudflared"
+cf_log = open("/tmp/cf_named.log", "wb")
 
-print("Tunnel URL:", cf_url or "Install cloudflared or check /tmp/cloudflared.log")
+cf_proc = subprocess.Popen(
+    [
+        cf_bin,
+        "tunnel",
+        "--no-autoupdate",
+        "--protocol", "http2",
+        "--edge-ip-version", "4",
+        "run",
+        "--token", token,
+    ],
+    stdout=cf_log,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+    close_fds=True,
+)
+time.sleep(5)
+print(f"Named tunnel PID: {cf_proc.pid}, poll: {cf_proc.poll()}")
 ```
 
 ## Step 5: Pull Model
 
 ```bash
-!ollama pull qwen3-coder:30b
+!ollama pull qwen3.6:27b
+!ollama list
 ```
 
 ## Step 6: Keep-Alive & GPU Monitor Thread
@@ -107,7 +131,7 @@ import time
 import urllib.request
 
 INTERVAL_SEC = 240  # 4 minutes
-OLLAMA_URL = "[http://127.0.0.1:11434](http://127.0.0.1:11434)"
+OLLAMA_URL = "http://127.0.0.1:11434"
 
 def check_ollama() -> str:
     try:
@@ -133,23 +157,20 @@ t.start()
 print("Keep-alive thread started.")
 ```
 
-## Step 7: Run first chat for smooth implementation
-
+## Step 7: Run First Chat via Named Tunnel
 
 ```python
-import os, re, urllib.request, json
+import json
+import urllib.request
 
-# Tunnel URL log se uthao, warna localhost fallback
-log = open("/tmp/cloudflared.log", errors="replace").read() if os.path.exists("/tmp/cloudflared.log") else ""
-m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", log)
-url = (m[-1] if m else "http://127.0.0.1:11434").rstrip("/")
+url = "https://ollama.shinbyte.cloud"
 print("Using:", url)
 
 payload = {
-    "model": "qwen3-coder:30b",
+    "model": "qwen3.6:27b",
     "messages": [
         {"role": "system", "content": "Reply in one short line."},
-        {"role": "user", "content": "hi how are you"}
+        {"role": "user", "content": "hi how are you"},
     ],
     "stream": False,
 }
@@ -162,4 +183,10 @@ req = urllib.request.Request(
 with urllib.request.urlopen(req, timeout=120) as r:
     data = json.loads(r.read().decode())
     print(data["message"]["content"])
+```
+
+## Remote Client Usage (Windows CMD)
+
+```cmd
+curl.exe -s --max-time 15 https://ollama.shinbyte.cloud/api/tags
 ```
